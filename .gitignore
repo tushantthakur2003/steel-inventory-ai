@@ -1,0 +1,45 @@
+# Databases & Enterprise Backups (Never commit live enterprise data)
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+backend/backups/
+backups/
+
+# Temporary backup files & uploaded enterprise workbooks
+*.bak
+*.final_refine_bak
+*.pre_ui_fix
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/reports/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment & OS
+.env
+.env.local
+.env.*.local
+.DS_Store
+Thumbs.db

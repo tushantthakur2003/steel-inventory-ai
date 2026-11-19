@@ -1,0 +1,11 @@
+Item Code,Item Name,Issue Date,Qty,UOM,Plant,Dept,Rate,Value
+STL-RB-012,TMT Rebar 12mm Fe500D,2026-01-10,25.0,MT,Yard 1,CC-101,580,14500
+STL-RB-016,TMT Rebar 16mm Fe500D,2026-01-11,30.0,MT,Yard 1,CC-101,575,17250
+,Sub Total Rebars Yard 1,,55.0,MT,Yard 1,,,31750
+STL-UB-200,Universal I-Beam 200 x 100 mm,2026-01-15,18.5,MT,Yard 2,CC-102,690,12765
+STL-UB-200,Universal I-Beam 200 x 100 mm,2026-01-15,18.5,MT,Yard 2,CC-102,690,12765
+STL-SS-304,Stainless Steel Round Bar 304 25mm,2026-01-18,500.0,KG,Shop 3,CC-103,4.2,2100
+STL-SHS-050,Square Hollow Section 50 x 50 x 3mm,2026-01-20,50.0,PCS,Yard 1,CC-104,42,2100
+,,,,,,,,
+STL-GI-080,Galvanized Iron Sheet 0.8mm,NOT_A_DATE,15.0,MT,Yard 2,CC-101,750,11250
+,Grand Total Company All Plants,,638.5,,All,,,74365
