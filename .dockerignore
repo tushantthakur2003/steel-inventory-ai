@@ -1,0 +1,41 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.dev_secret
+.DS_Store
+Thumbs.db
+
+# Local environments & caches
+backend/.venv
+backend/__pycache__
+backend/**/__pycache__
+*.pyc
+*.pyo
+frontend/node_modules
+frontend/dist
+
+# Local databases, uploads & private company data
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+backend/backups
+backend/demo_archive
+backend/uploads/*
+backend/reports
+company_data
+
+# Test & local launcher scripts
+*.bat
+*.command
+debug_browser.mjs
+test_phase3_e2e.mjs
+verify_migration_api.py
+backend/test_*.py
+backend/test_data
+backend/backup_snapshot.py
+backend/create_test_datasets.py
+backend/execute_phase4_migration.py
+backend/setup_phase1_isolation.py

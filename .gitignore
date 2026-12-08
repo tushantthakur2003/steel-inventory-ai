@@ -41,5 +41,7 @@ pnpm-debug.log*
 .env
 .env.local
 .env.*.local
+.dev_secret
+company_data/
 .DS_Store
 Thumbs.db

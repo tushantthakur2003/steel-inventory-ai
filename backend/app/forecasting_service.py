@@ -40,8 +40,14 @@ def load_and_prepare_item_series(
     Extract, aggregate into monthly buckets, build continuous timeline,
     detect outliers, classify demand pattern, and check data sufficiency.
     """
+    dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
+    if dialect_name == "postgresql":
+        month_expr = func.to_char(ConsumptionTransaction.transaction_date, "YYYY-MM")
+    else:
+        month_expr = func.strftime("%Y-%m", ConsumptionTransaction.transaction_date)
+
     query = db.query(
-        func.strftime("%Y-%m", ConsumptionTransaction.transaction_date).label("month"),
+        month_expr.label("month"),
         func.sum(ConsumptionTransaction.quantity).label("total_qty"),
         func.count(ConsumptionTransaction.id).label("txn_count"),
         func.max(ConsumptionTransaction.unit_of_measurement).label("uom"),
@@ -53,7 +59,7 @@ def load_and_prepare_item_series(
     if plant and plant != "All":
         query = query.filter(ConsumptionTransaction.plant_name == plant)
 
-    rows = query.group_by(func.strftime("%Y-%m", ConsumptionTransaction.transaction_date)).order_by("month").all()
+    rows = query.group_by(month_expr).order_by("month").all()
 
     # Look up item code and unit from inventory registry if available
     inv_item = (

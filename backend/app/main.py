@@ -6,13 +6,21 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
+from app.config import (
+    APP_ENV,
+    IS_PRODUCTION,
+    CORS_ORIGINS,
+    ALLOW_DEMO_RESET,
+    DB_ENGINE_NAME,
+)
 from app.database import engine, Base, get_db, SessionLocal
-from app.models import InventoryItem, UploadedFile, ConsumptionTransaction
+from app.models import InventoryItem, UploadedFile, ConsumptionTransaction, User
 from app.schemas import (
     InventoryItemCreate,
     InventoryItemResponse,
@@ -23,6 +31,22 @@ from app.schemas import (
     ImportConfirmRequest,
     ImportConfirmResponse,
     UploadedFileSummary,
+    AuthSetupRequest,
+    LoginRequest,
+    UserResponse,
+    TokenResponse,
+    UserCreateRequest,
+    UserUpdateRequest,
+    ChangePasswordRequest,
+)
+from app.auth import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    get_current_user,
+    get_current_user_for_export,
+    require_roles,
+    bootstrap_admin_if_configured,
 )
 from app import crud
 from app.seed_data import seed_database_if_empty, SEED_ITEMS
@@ -33,12 +57,15 @@ UPLOAD_DIR = excel_service.UPLOAD_DIR
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Create DB tables
+    # Create DB tables (including users)
     Base.metadata.create_all(bind=engine)
-    # Seed sample steel inventory data if empty
     db = SessionLocal()
     try:
-        seed_database_if_empty(db)
+        # Bootstrap initial admin if DEFAULT_ADMIN_* env vars are configured
+        bootstrap_admin_if_configured(db)
+        # Seed sample steel inventory data ONLY in non-production / demo-enabled mode
+        if ALLOW_DEMO_RESET:
+            seed_database_if_empty(db)
     finally:
         db.close()
     yield
@@ -46,40 +73,245 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Steel Inventory AI - API",
-    description="Backend foundation and Phase 2 historical consumption analysis platform",
-    version="2.0.0",
+    description="Enterprise steel inventory, historical consumption analytics, and AI forecasting platform",
+    version="3.0.0",
     lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
 )
 
-# Enable CORS for frontend Vite dev server & production
+# Enable CORS for configured frontend origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 
 # =====================================================================
-# Phase 1: Endpoints (Preserved 100%)
+# Phase 3 (Production): Authentication & User Management Endpoints
+# =====================================================================
+
+@app.get("/api/auth/status")
+def auth_status(db: Session = Depends(get_db)):
+    """Public status endpoint for frontend login vs initial admin setup."""
+    user_count = db.query(User).count()
+    return {
+        "needs_setup": user_count == 0,
+        "app_env": APP_ENV,
+        "allow_demo_reset": ALLOW_DEMO_RESET,
+        "db_engine": DB_ENGINE_NAME,
+    }
+
+
+@app.post("/api/auth/setup", response_model=TokenResponse, status_code=201)
+def initial_admin_setup(req: AuthSetupRequest, db: Session = Depends(get_db)):
+    """One-time setup to create the first Admin account when no users exist."""
+    if db.query(User).count() > 0:
+        raise HTTPException(
+            status_code=403,
+            detail="Initial setup already completed. Please sign in with your account.",
+        )
+
+    email = req.email.strip().lower()
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    admin = User(
+        email=email,
+        full_name=req.full_name.strip(),
+        hashed_password=hash_password(req.password),
+        role="admin",
+        is_active=True,
+        last_login_at=datetime.utcnow(),
+    )
+    db.add(admin)
+    db.commit()
+    db.refresh(admin)
+
+    token = create_access_token(admin)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": admin.to_dict(),
+    }
+
+
+@app.post("/api/auth/login", response_model=TokenResponse)
+def login(req: LoginRequest, db: Session = Depends(get_db)):
+    """Authenticate user with email and password and return JWT bearer token."""
+    email = req.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+    if not user or not verify_password(req.password, user.hashed_password):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="This account has been deactivated. Contact an administrator.")
+
+    user.last_login_at = datetime.utcnow()
+    db.commit()
+    db.refresh(user)
+
+    token = create_access_token(user)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": user.to_dict(),
+    }
+
+
+@app.get("/api/auth/me", response_model=UserResponse)
+def get_me(current_user: User = Depends(get_current_user)):
+    """Return the currently authenticated user profile."""
+    return current_user.to_dict()
+
+
+@app.post("/api/auth/change-password")
+def change_password(
+    req: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allow an authenticated user to change their own password."""
+    if not verify_password(req.current_password, current_user.hashed_password):
+        raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    current_user.hashed_password = hash_password(req.new_password)
+    db.commit()
+    return {"message": "Password updated successfully."}
+
+
+@app.get("/api/auth/users", response_model=list[UserResponse])
+def list_users(
+    _admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Admin-only: list all registered users."""
+    users = db.query(User).order_by(User.id.asc()).all()
+    return [u.to_dict() for u in users]
+
+
+@app.post("/api/auth/users", response_model=UserResponse, status_code=201)
+def create_user(
+    req: UserCreateRequest,
+    _admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Admin-only: create a new company user with assigned role."""
+    email = req.email.strip().lower()
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(status_code=400, detail=f"User with email '{email}' already exists.")
+
+    new_user = User(
+        email=email,
+        full_name=req.full_name.strip(),
+        hashed_password=hash_password(req.password),
+        role=req.role,
+        is_active=True,
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    return new_user.to_dict()
+
+
+@app.patch("/api/auth/users/{user_id}", response_model=UserResponse)
+def update_user(
+    user_id: int,
+    req: UserUpdateRequest,
+    admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Admin-only: update a user's name, role, active status, or reset password."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    # Prevent demoting or deactivating the last active admin
+    if target.role == "admin" and target.is_active:
+        will_lose_admin = (req.role is not None and req.role != "admin") or (req.is_active is False)
+        if will_lose_admin:
+            active_admins = db.query(User).filter(User.role == "admin", User.is_active.is_(True)).count()
+            if active_admins <= 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot deactivate or demote the last active administrator.",
+                )
+
+    if req.full_name is not None:
+        target.full_name = req.full_name.strip()
+    if req.role is not None:
+        target.role = req.role
+    if req.is_active is not None:
+        target.is_active = req.is_active
+    if req.password is not None:
+        target.hashed_password = hash_password(req.password)
+
+    db.commit()
+    db.refresh(target)
+    return target.to_dict()
+
+
+@app.delete("/api/auth/users/{user_id}")
+def delete_user(
+    user_id: int,
+    admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Admin-only: delete a user account."""
+    if admin.id == user_id:
+        raise HTTPException(status_code=400, detail="You cannot delete your own account.")
+
+    target = db.query(User).filter(User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    if target.role == "admin" and target.is_active:
+        active_admins = db.query(User).filter(User.role == "admin", User.is_active.is_(True)).count()
+        if active_admins <= 1:
+            raise HTTPException(status_code=400, detail="Cannot delete the last active administrator.")
+
+    db.delete(target)
+    db.commit()
+    return {"message": "User deleted successfully.", "id": user_id}
+
+
+# =====================================================================
+# Phase 1: Endpoints (Protected with Auth & RBAC)
 # =====================================================================
 
 @app.get("/api/health")
 def health_check():
     from app.database import DB_PATH
-    return {
+    payload = {
         "status": "healthy",
         "service": "Steel Inventory AI Backend",
-        "version": "2.0.0",
-        "database_file": os.path.basename(DB_PATH),
-        "database_path": DB_PATH,
-        "phase": "Phase 2: Historical Excel & Consumption Analysis Active"
+        "version": "3.0.0",
+        "app_env": APP_ENV,
+        "db_engine": DB_ENGINE_NAME,
+        "allow_demo_reset": ALLOW_DEMO_RESET,
     }
+    if not IS_PRODUCTION:
+        payload["database_file"] = os.path.basename(DB_PATH)
+    return payload
 
 
 @app.get("/api/dashboard", response_model=DashboardStatsResponse)
-def get_dashboard(db: Session = Depends(get_db)):
+def get_dashboard(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Returns top-level KPIs: Total Items, Total Stock, Monthly Consumption, Low Stock Items."""
     stats = crud.get_dashboard_stats(db)
     return stats
@@ -91,6 +323,7 @@ def list_inventory(
     limit: int = Query(2000, ge=1, le=5000),
     search: str = Query(None, description="Search term for name, code or category"),
     category: str = Query(None, description="Filter by category"),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Returns list of steel inventory items with calculated fields."""
@@ -98,8 +331,12 @@ def list_inventory(
 
 
 @app.post("/api/inventory", response_model=InventoryItemResponse, status_code=201)
-def add_inventory_item(item: InventoryItemCreate, db: Session = Depends(get_db)):
-    """Add a new steel inventory item into the SQLite database."""
+def add_inventory_item(
+    item: InventoryItemCreate,
+    _user: User = Depends(require_roles("admin", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Add a new steel inventory item into the database."""
     existing = crud.get_item_by_code(db, item.item_code.strip().upper())
     if existing:
         raise HTTPException(
@@ -110,7 +347,11 @@ def add_inventory_item(item: InventoryItemCreate, db: Session = Depends(get_db))
 
 
 @app.get("/api/inventory/{item_id}", response_model=InventoryItemResponse)
-def get_inventory_item(item_id: int, db: Session = Depends(get_db)):
+def get_inventory_item(
+    item_id: int,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     item = crud.get_item_by_id(db, item_id)
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
@@ -118,7 +359,11 @@ def get_inventory_item(item_id: int, db: Session = Depends(get_db)):
 
 
 @app.delete("/api/inventory/{item_id}")
-def delete_inventory_item(item_id: int, db: Session = Depends(get_db)):
+def delete_inventory_item(
+    item_id: int,
+    _user: User = Depends(require_roles("admin", "manager")),
+    db: Session = Depends(get_db),
+):
     success = crud.delete_item(db, item_id)
     if not success:
         raise HTTPException(status_code=404, detail="Item not found")
@@ -126,14 +371,25 @@ def delete_inventory_item(item_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/api/categories")
-def get_categories(db: Session = Depends(get_db)):
+def get_categories(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     categories = crud.get_categories(db)
     return {"categories": categories}
 
 
 @app.post("/api/reset-demo")
-def reset_demo_data(db: Session = Depends(get_db)):
-    """Utility endpoint to re-seed Phase 1 demo data."""
+def reset_demo_data(
+    _admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Utility endpoint to re-seed Phase 1 demo data (disabled in production)."""
+    if not ALLOW_DEMO_RESET:
+        raise HTTPException(
+            status_code=403,
+            detail="Demo reset is disabled in production mode to protect live company data.",
+        )
     db.query(InventoryItem).delete()
     for item_data in SEED_ITEMS:
         item = InventoryItem(**item_data)
@@ -149,6 +405,7 @@ def reset_demo_data(db: Session = Depends(get_db)):
 @app.post("/api/historical/upload", response_model=FileUploadResponse)
 async def upload_historical_file(
     file: UploadFile = File(...),
+    _user: User = Depends(require_roles("admin", "manager")),
     db: Session = Depends(get_db)
 ):
     """Upload Excel (.xlsx, .xls) or CSV file, save securely, detect columns, and return preview."""
@@ -212,6 +469,7 @@ async def upload_historical_file(
 @app.post("/api/historical/preview", response_model=ParsePreviewResponse)
 def preview_column_mapping(
     req: ColumnMappingRequest,
+    _user: User = Depends(require_roles("admin", "manager")),
     db: Session = Depends(get_db)
 ):
     """Re-validate file using the user-specified or edited column mapping."""
@@ -246,6 +504,7 @@ def preview_column_mapping(
 @app.post("/api/historical/confirm-import", response_model=ImportConfirmResponse)
 def confirm_historical_import(
     req: ImportConfirmRequest,
+    _user: User = Depends(require_roles("admin", "manager")),
     db: Session = Depends(get_db)
 ):
     """Execute final import of validated transactions into SQLite database."""
@@ -304,7 +563,10 @@ def confirm_historical_import(
 
 
 @app.get("/api/historical/files", response_model=list[UploadedFileSummary])
-def list_uploaded_files(db: Session = Depends(get_db)):
+def list_uploaded_files(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """List historical file upload logs with row counts and status."""
     files = db.query(UploadedFile).order_by(UploadedFile.id.desc()).all()
     return [
@@ -325,7 +587,11 @@ def list_uploaded_files(db: Session = Depends(get_db)):
 
 
 @app.delete("/api/historical/files/{file_id}")
-def delete_uploaded_file(file_id: int, db: Session = Depends(get_db)):
+def delete_uploaded_file(
+    file_id: int,
+    _user: User = Depends(require_roles("admin", "manager")),
+    db: Session = Depends(get_db),
+):
     """Delete an uploaded file record and its associated imported transactions."""
     file_record = db.query(UploadedFile).filter(UploadedFile.id == file_id).first()
     if not file_record:
@@ -352,7 +618,10 @@ def delete_uploaded_file(file_id: int, db: Session = Depends(get_db)):
 # =====================================================================
 
 @app.get("/api/analytics/filters")
-def get_analytics_filter_options(db: Session = Depends(get_db)):
+def get_analytics_filter_options(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Return available filter options: distinct units, plants, cost centres, date range."""
     return analytics_service.get_available_filters(db)
 
@@ -365,6 +634,7 @@ def get_analytics_dashboard(
     date_from: Optional[str] = Query(None, description="Start date YYYY-MM-DD"),
     date_to: Optional[str] = Query(None, description="End date YYYY-MM-DD"),
     search: Optional[str] = Query(None, description="Search item name or code"),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Return comprehensive consumption analytics data strictly segregated by unit."""
@@ -389,6 +659,7 @@ def list_consumption_transactions(
     search: Optional[str] = Query(None),
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Retrieve paginated consumption transaction records with plant, cost centre, and date filters."""
@@ -413,6 +684,7 @@ def export_analytics_excel(
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    _user: User = Depends(get_current_user_for_export),
     db: Session = Depends(get_db)
 ):
     """Generate and stream a multi-sheet Excel workbook of consumption analysis."""
@@ -443,6 +715,7 @@ def export_analytics_csv(
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    _user: User = Depends(get_current_user_for_export),
     db: Session = Depends(get_db)
 ):
     """Generate and stream a CSV export of consumption reports."""
@@ -473,6 +746,7 @@ def export_analytics_pdf(
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    _user: User = Depends(get_current_user_for_export),
     db: Session = Depends(get_db)
 ):
     """Generate and stream an official PDF audit report of consumption analysis."""
@@ -495,8 +769,16 @@ def export_analytics_pdf(
 
 
 @app.post("/api/historical/seed-demo-history")
-def seed_demo_historical_data(db: Session = Depends(get_db)):
-    """Seed comprehensive sample historical company consumption data (clearly labeled as demo)."""
+def seed_demo_historical_data(
+    _admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Seed comprehensive sample historical company consumption data (disabled in production)."""
+    if not ALLOW_DEMO_RESET:
+        raise HTTPException(
+            status_code=403,
+            detail="Demo historical seeding is disabled in production mode.",
+        )
     from create_test_datasets import generate_main_historical_excel
     excel_path = generate_main_historical_excel()
     
@@ -556,6 +838,7 @@ def get_forecasting_dashboard(
     unit: str = Query("All", description="Active Unit: All, MT, KG, PCS"),
     plant: str = Query("All", description="Plant / Yard filter"),
     horizon: int = Query(3, description="Forecast horizon in months: 1, 3, or 6"),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -577,6 +860,7 @@ def get_item_forecast(
     item_name: str,
     unit: Optional[str] = Query(None),
     plant: Optional[str] = Query(None),
+    _user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -598,7 +882,10 @@ def get_item_forecast(
 
 
 @app.post("/api/forecasting/refresh")
-def refresh_all_forecasts(db: Session = Depends(get_db)):
+def refresh_all_forecasts(
+    _user: User = Depends(require_roles("admin", "manager")),
+    db: Session = Depends(get_db),
+):
     """
     Triggers a fresh machine learning backtesting and forecasting run
     across all steel inventory items, saving the new run in SQLite.
@@ -616,6 +903,7 @@ def export_forecasting_excel(
     unit: str = Query("All"),
     plant: str = Query("All"),
     horizon: int = Query(3),
+    _user: User = Depends(get_current_user_for_export),
     db: Session = Depends(get_db)
 ):
     """
@@ -634,4 +922,31 @@ def export_forecasting_excel(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
+
+
+# =====================================================================
+# Phase 4 (Cloud Production): Serve Compiled React SPA from FastAPI
+# =====================================================================
+
+_DEFAULT_STATIC_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist")
+)
+STATIC_DIR = os.path.abspath(os.getenv("STATIC_DIR", "").strip() or _DEFAULT_STATIC_DIR)
+
+if os.path.isdir(STATIC_DIR) and os.path.isfile(os.path.join(STATIC_DIR, "index.html")):
+    _assets_dir = os.path.join(STATIC_DIR, "assets")
+    if os.path.isdir(_assets_dir):
+        app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        # Never swallow unknown API routes
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+
+        candidate = os.path.realpath(os.path.join(STATIC_DIR, full_path))
+        if candidate.startswith(os.path.realpath(STATIC_DIR) + os.sep) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+
+        return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import WelcomeScreen from './components/WelcomeScreen';
+import LoginScreen from './components/LoginScreen';
 import Sidebar from './components/Sidebar';
 import TopHeader from './components/TopHeader';
 import AddItemModal from './components/AddItemModal';
@@ -19,10 +20,26 @@ import {
   addInventoryItem,
   deleteInventoryItem,
   fetchCategories,
+  fetchAuthStatus,
+  fetchCurrentUser,
+  getAuthToken,
+  clearAuthToken,
+  setUnauthorizedHandler,
 } from './api';
 
 export default function App() {
-  // Screen state: 'welcome' or 'app' (default 'app' to load executive dashboard directly)
+  // Authentication & runtime state
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authStatus, setAuthStatus] = useState({
+    needs_setup: false,
+    app_env: 'development',
+    allow_demo_reset: false,
+    db_engine: 'sqlite',
+  });
+  const [currentUser, setCurrentUser] = useState(null);
+  const [backendError, setBackendError] = useState('');
+
+  // Screen state: 'welcome' or 'app'
   const [currentScreen, setCurrentScreen] = useState('app');
   // Navigation section state
   const [activeSection, setActiveSection] = useState('dashboard');
@@ -48,8 +65,53 @@ export default function App() {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Load initial data
+  const handleLogout = useCallback(() => {
+    clearAuthToken();
+    setCurrentUser(null);
+    setActiveSection('dashboard');
+  }, []);
+
+  // Register global 401 handler
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setCurrentUser(null);
+    });
+  }, []);
+
+  // Bootstrap authentication state on mount
+  const initAuth = useCallback(async () => {
+    setAuthLoading(true);
+    setBackendError('');
+    try {
+      const status = await fetchAuthStatus();
+      setAuthStatus(status);
+
+      const existingToken = getAuthToken();
+      if (existingToken && !status.needs_setup) {
+        try {
+          const user = await fetchCurrentUser();
+          setCurrentUser(user);
+        } catch {
+          clearAuthToken();
+          setCurrentUser(null);
+        }
+      } else {
+        setCurrentUser(null);
+      }
+    } catch (err) {
+      setBackendError(err.message || 'Unable to connect to backend server.');
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    initAuth();
+  }, [initAuth]);
+
+  // Load initial data once authenticated
   const loadData = useCallback(async () => {
+    if (!currentUser) return;
     try {
       setIsRefreshing(true);
       const [dashData, invData, cats] = await Promise.all([
@@ -65,11 +127,13 @@ export default function App() {
     } finally {
       setIsRefreshing(false);
     }
-  }, [searchTerm, selectedCategory]);
+  }, [currentUser, searchTerm, selectedCategory]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    if (currentUser) {
+      loadData();
+    }
+  }, [currentUser, loadData]);
 
   // Handle adding an item
   const handleAddItem = async (newItemData) => {
@@ -89,6 +153,13 @@ export default function App() {
     }
   };
 
+  const handleAuthSuccess = (user) => {
+    setCurrentUser(user);
+    setAuthStatus((prev) => ({ ...prev, needs_setup: false }));
+    setCurrentScreen('app');
+    setActiveSection('dashboard');
+  };
+
   // Switch to main app from Welcome screen
   const handleStartApp = () => {
     setCurrentScreen('app');
@@ -100,10 +171,63 @@ export default function App() {
     setCurrentScreen('welcome');
   };
 
+  // Loading auth state
+  if (authLoading) {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: 'var(--navy-950)',
+        color: 'var(--white)',
+        fontSize: '0.95rem',
+      }}>
+        Connecting to Steel Inventory AI...
+      </div>
+    );
+  }
+
+  // Backend unreachable
+  if (backendError) {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: 'var(--navy-950)',
+        color: 'var(--white)',
+        padding: '24px',
+        textAlign: 'center',
+        gap: '14px',
+      }}>
+        <h2 style={{ margin: 0 }}>Backend Server Unreachable</h2>
+        <p style={{ margin: 0, color: 'var(--grey-300)', maxWidth: '420px', fontSize: '0.9rem' }}>
+          {backendError}. Make sure the FastAPI backend is running on port 8000, then retry.
+        </p>
+        <button className="btn btn-primary" onClick={initAuth}>Retry Connection</button>
+      </div>
+    );
+  }
+
+  // Require login or initial admin setup
+  if (!currentUser) {
+    return (
+      <LoginScreen
+        needsSetup={authStatus.needs_setup}
+        onAuthSuccess={handleAuthSuccess}
+      />
+    );
+  }
+
   // If user is on Welcome Screen
   if (currentScreen === 'welcome') {
     return <WelcomeScreen onStart={handleStartApp} />;
   }
+
+  const canWrite = currentUser.role === 'admin' || currentUser.role === 'manager';
 
   // Section title mapping
   const sectionTitles = {
@@ -111,10 +235,10 @@ export default function App() {
     inventory: 'Inventory Master Registry',
     consumption: 'Consumption Tracking',
     analytics: 'Inventory Analytics',
-    'ai-forecasting': 'AI Demand Forecasting & Intelligence (Phase 3)',
+    'ai-forecasting': 'AI Demand Forecasting & Intelligence',
     alerts: 'Stock Level Alerts',
     reports: 'Compliance & Audit Reports',
-    settings: 'Warehouse & Database Settings',
+    settings: 'Warehouse, Security & User Settings',
   };
 
   return (
@@ -125,6 +249,7 @@ export default function App() {
         onSelectSection={setActiveSection}
         onReturnWelcome={handleReturnWelcome}
         lowStockCount={stats.low_stock_items}
+        dbEngine={authStatus.db_engine}
       />
 
       {/* Main Content Area */}
@@ -135,6 +260,9 @@ export default function App() {
           onOpenAddModal={() => setIsAddModalOpen(true)}
           onRefresh={loadData}
           isRefreshing={isRefreshing}
+          currentUser={currentUser}
+          onLogout={handleLogout}
+          canWrite={canWrite}
         />
 
         {/* Page Content Rendered Based on Active Section */}
@@ -143,7 +271,7 @@ export default function App() {
             stats={stats}
             inventory={inventory}
             onNavigateToInventory={() => setActiveSection('inventory')}
-            onOpenAddModal={() => setIsAddModalOpen(true)}
+            onOpenAddModal={canWrite ? () => setIsAddModalOpen(true) : undefined}
           />
         )}
 
@@ -151,8 +279,8 @@ export default function App() {
           <InventoryPage
             inventory={inventory}
             categories={categories}
-            onOpenAddModal={() => setIsAddModalOpen(true)}
-            onDeleteItem={handleDeleteItem}
+            onOpenAddModal={canWrite ? () => setIsAddModalOpen(true) : undefined}
+            onDeleteItem={canWrite ? handleDeleteItem : undefined}
             searchTerm={searchTerm}
             setSearchTerm={setSearchTerm}
             selectedCategory={selectedCategory}
@@ -170,15 +298,23 @@ export default function App() {
           />
         )}
         {activeSection === 'reports' && <ReportsPage />}
-        {activeSection === 'settings' && <SettingsPage onResetSuccess={loadData} />}
+        {activeSection === 'settings' && (
+          <SettingsPage
+            onResetSuccess={loadData}
+            currentUser={currentUser}
+            authStatus={authStatus}
+          />
+        )}
       </div>
 
       {/* Add Item Modal */}
-      <AddItemModal
-        isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
-        onSave={handleAddItem}
-      />
+      {canWrite && (
+        <AddItemModal
+          isOpen={isAddModalOpen}
+          onClose={() => setIsAddModalOpen(false)}
+          onSave={handleAddItem}
+        />
+      )}
     </div>
   );
 }

@@ -7,7 +7,8 @@ import pandas as pd
 from sqlalchemy.orm import Session
 from app.models import UploadedFile, ConsumptionTransaction
 
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+DEFAULT_UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+UPLOAD_DIR = os.getenv("UPLOAD_DIR", "").strip() or DEFAULT_UPLOAD_DIR
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # Standard Target Fields and their Synonym Matchers

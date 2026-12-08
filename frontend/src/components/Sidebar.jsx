@@ -24,7 +24,7 @@ const NAV_ITEMS = [
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
-export default function Sidebar({ activeSection, onSelectSection, onReturnWelcome, lowStockCount = 0 }) {
+export default function Sidebar({ activeSection, onSelectSection, onReturnWelcome, lowStockCount = 0, dbEngine = 'sqlite' }) {
   return (
     <aside style={{
       width: '260px',
@@ -195,7 +195,7 @@ export default function Sidebar({ activeSection, onSelectSection, onReturnWelcom
         {/* Database Status indicator */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.75rem', color: 'var(--grey-400)' }}>
           <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#10b981' }}></span>
-          <span>FastAPI + SQLite Active</span>
+          <span>FastAPI + {dbEngine === 'postgresql' ? 'PostgreSQL' : 'SQLite'} Active</span>
         </div>
       </div>
     </aside>
