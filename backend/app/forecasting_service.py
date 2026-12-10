@@ -30,16 +30,38 @@ def get_next_month_str(year_month_str: str, offset: int = 1) -> str:
     return f"{new_year:04d}-{new_month:02d}"
 
 
+def _get_last_complete_month(db: Session) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Determine the dataset's last complete calendar month and any partial trailing month.
+    If max(transaction_date).day < 25, the trailing month is incomplete (e.g., 4 days of Nov 2026)
+    and must be excluded from trend slope / backtesting / model training to avoid false 'decreasing' trends.
+    """
+    max_dt = db.query(func.max(ConsumptionTransaction.transaction_date)).scalar()
+    if not max_dt:
+        return None, None
+    trailing_month = max_dt.strftime("%Y-%m")
+    if max_dt.day < 25:
+        last_complete = get_next_month_str(trailing_month, -1)
+        return last_complete, trailing_month
+    return trailing_month, None
+
+
 def load_and_prepare_item_series(
     db: Session,
     item_name: str,
     unit: Optional[str] = None,
-    plant: Optional[str] = None
+    plant: Optional[str] = None,
+    last_complete_month: Optional[str] = None,
+    partial_trailing_month: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Extract, aggregate into monthly buckets, build continuous timeline,
-    detect outliers, classify demand pattern, and check data sufficiency.
+    Extract, aggregate into monthly buckets, build continuous timeline through the dataset's
+    last complete month (excluding partial trailing boundary months), detect outliers,
+    classify demand pattern, and check data sufficiency.
     """
+    if last_complete_month is None and partial_trailing_month is None:
+        last_complete_month, partial_trailing_month = _get_last_complete_month(db)
+
     dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
     if dialect_name == "postgresql":
         month_expr = func.to_char(ConsumptionTransaction.transaction_date, "YYYY-MM")
@@ -61,39 +83,55 @@ def load_and_prepare_item_series(
 
     rows = query.group_by(month_expr).order_by("month").all()
 
-    # Look up item code and unit from inventory registry if available
-    inv_item = (
-        db.query(InventoryItem).filter(InventoryItem.item_name == item_name).first()
-        or db.query(InventoryItem).filter(func.lower(InventoryItem.item_name) == item_name.strip().lower()).first()
-    )
-    if not inv_item and rows and rows[0].item_code:
-        inv_item = db.query(InventoryItem).filter(func.lower(InventoryItem.item_code) == rows[0].item_code.strip().lower()).first()
-    item_code = inv_item.item_code if inv_item else (rows[0].item_code if rows and rows[0].item_code else "")
-    effective_unit = unit if unit and unit != "All" else (rows[0].uom if rows else (inv_item.unit_of_measurement if inv_item else "MT"))
+    # Look up inventory registry: prefer the linked stock-sheet Item Code, then exact name
+    inv_item = None
+    linked_code = next((r.item_code for r in rows if r.item_code), None)
+    if linked_code:
+        inv_item = db.query(InventoryItem).filter(InventoryItem.item_code == linked_code.strip()).first()
+    if not inv_item:
+        inv_item = (
+            db.query(InventoryItem).filter(InventoryItem.item_name == item_name).first()
+            or db.query(InventoryItem).filter(func.lower(InventoryItem.item_name) == item_name.strip().lower()).first()
+        )
+    item_code = inv_item.item_code if inv_item else (linked_code or "")
+    effective_unit = unit if unit and unit != "All" else (rows[0].uom if rows else (inv_item.unit_of_measurement if inv_item else "KGS"))
 
-    if not rows:
+    # Exclude partial trailing month (e.g., 4-day Nov 2026) from statistical training series
+    complete_rows = [r for r in rows if not partial_trailing_month or r.month != partial_trailing_month]
+
+    if not complete_rows:
+        raw_total = sum(float(r.total_qty or 0.0) for r in rows)
+        raw_history = [
+            {"month": r.month, "quantity": round(float(r.total_qty or 0.0), 2), "txn_count": int(r.txn_count or 0), "is_zero": False}
+            for r in rows
+        ]
         return {
             "has_data": False,
             "item_name": item_name,
             "item_code": item_code,
             "unit": effective_unit,
             "plant": plant or "All",
-            "months": [],
-            "quantities": [],
-            "history": [],
+            "months": [r.month for r in rows],
+            "quantities": [float(r.total_qty or 0.0) for r in rows],
+            "history": raw_history,
             "outlier_months": [],
             "demand_pattern": "insufficient_data",
             "trend_direction": "stable",
             "trend_slope": 0.0,
-            "reason": "Zero consumption records found in database for this item."
+            "total_months": len(rows),
+            "non_zero_months": len(rows),
+            "total_quantity": raw_total,
+            "mean_monthly": raw_total / max(1, len(rows)),
+            "partial_month_excluded": partial_trailing_month,
+            "reason": "Item has only partial-month or zero complete-month consumption records."
         }
 
-    raw_dict = {r.month: float(r.total_qty or 0.0) for r in rows}
-    txn_dict = {r.month: int(r.txn_count or 0) for r in rows}
+    raw_dict = {r.month: float(r.total_qty or 0.0) for r in complete_rows}
+    txn_dict = {r.month: int(r.txn_count or 0) for r in complete_rows}
 
-    # Continuous monthly timeline from first month to last month
-    start_month = rows[0].month
-    end_month = rows[-1].month
+    # Continuous monthly timeline from item's first active month through dataset's last complete month
+    start_month = complete_rows[0].month
+    end_month = max(complete_rows[-1].month, last_complete_month) if last_complete_month else complete_rows[-1].month
 
     cur = start_month
     continuous_months = []
@@ -104,7 +142,6 @@ def load_and_prepare_item_series(
         continuous_months.append(cur)
         qty = raw_dict.get(cur, 0.0)
         cnt = txn_dict.get(cur, 0)
-        # Net monthly consumption: clamp to 0.0 for statistical forecasting models that require non-negative demand
         net_qty = max(0.0, qty)
         continuous_quantities.append(net_qty)
         history.append({
@@ -185,7 +222,7 @@ def load_and_prepare_item_series(
         trend_direction = "stable"
 
     return {
-        "has_data": total_months >= 3,
+        "has_data": total_months >= 3 and non_zero_months >= 3,
         "item_name": item_name,
         "item_code": item_code,
         "unit": effective_unit,
@@ -201,6 +238,7 @@ def load_and_prepare_item_series(
         "non_zero_months": non_zero_months,
         "total_quantity": float(np.sum(quantities_arr)),
         "mean_monthly": float(np.mean(quantities_arr)) if total_months > 0 else 0.0,
+        "partial_month_excluded": partial_trailing_month,
     }
 
 
@@ -580,7 +618,9 @@ def compute_item_forecast(
     db: Session,
     item_name: str,
     unit: Optional[str] = None,
-    plant: Optional[str] = None
+    plant: Optional[str] = None,
+    last_complete_month: Optional[str] = None,
+    partial_trailing_month: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Complete end-to-end forecasting pipeline for an individual steel inventory item:
@@ -590,9 +630,17 @@ def compute_item_forecast(
     4. Projects 1, 3, and 6 months future horizons.
     5. Calculates 80% uncertainty confidence intervals.
     """
-    prep = load_and_prepare_item_series(db, item_name, unit=unit, plant=plant)
+    prep = load_and_prepare_item_series(
+        db,
+        item_name,
+        unit=unit,
+        plant=plant,
+        last_complete_month=last_complete_month,
+        partial_trailing_month=partial_trailing_month,
+    )
 
     if not prep["has_data"]:
+        nz = prep.get("non_zero_months", 0)
         return {
             "status": "insufficient_data",
             "item_name": item_name,
@@ -602,13 +650,13 @@ def compute_item_forecast(
             "selected_model": "None (Insufficient Historical Data)",
             "trend_direction": "stable",
             "demand_pattern": "insufficient_data",
-            "historical_avg_monthly": 0.0,
-            "historical_total_quantity": 0.0,
-            "historical_months_count": 0,
+            "historical_avg_monthly": round(prep.get("mean_monthly", 0.0), 2),
+            "historical_total_quantity": round(prep.get("total_quantity", 0.0), 2),
+            "historical_months_count": nz,
             "validation_wape": None,
             "validation_mae": None,
             "validation_rmse": None,
-            "validation_period_desc": "N/A - Item has fewer than 3 monthly observations",
+            "validation_period_desc": f"N/A - Item has only {nz} active consumption month(s) (minimum 3 required)",
             "forecast_m1": 0.0,
             "forecast_m3": 0.0,
             "forecast_m6": 0.0,
@@ -619,7 +667,7 @@ def compute_item_forecast(
             "forecast_timeline": [],
             "candidate_models": [],
             "outlier_months": [],
-            "warning_notes": "Reliable machine learning forecast cannot yet be generated. The item requires at least 3 monthly historical consumption records."
+            "warning_notes": f"Insufficient history ({nz} active month(s)). At least 3 active consumption months are required for reliable AI forecasting."
         }
 
     series = prep["quantities"]
@@ -765,18 +813,14 @@ def generate_and_store_all_forecasts(
     Executes a comprehensive forecast run for all steel inventory items,
     evaluating backtest performance and persisting results in SQLite.
     """
-    # Get all distinct (item_name, unit_of_measurement) pairs across both inventory_items and consumption_transactions
-    inv_pairs = {
-        (i.item_name, i.unit_of_measurement)
-        for i in db.query(InventoryItem.item_name, InventoryItem.unit_of_measurement).all()
-        if i.item_name and i.unit_of_measurement
-    }
+    # Forecast every (item_name, unit) track that has real consumption history.
+    # Store items with zero consumption in the history window are not forecastable and are excluded.
     tx_pairs = {
         (t[0], t[1])
         for t in db.query(ConsumptionTransaction.item_name, ConsumptionTransaction.unit_of_measurement).distinct().all()
         if t[0] and t[1]
     }
-    all_item_pairs = sorted(list(inv_pairs.union(tx_pairs)), key=lambda x: (x[0].upper(), x[1].upper()))
+    all_item_pairs = sorted(list(tx_pairs), key=lambda x: (x[0].upper(), x[1].upper()))
 
     run = ForecastRun(
         run_timestamp=datetime.utcnow(),
@@ -792,9 +836,18 @@ def generate_and_store_all_forecasts(
     decreasing_count = 0
     intermittent_count = 0
 
+    last_complete_month, partial_trailing_month = _get_last_complete_month(db)
+
     item_forecast_objs = []
     for item_name, unit in all_item_pairs:
-        result = compute_item_forecast(db, item_name, unit=unit, plant=None)
+        result = compute_item_forecast(
+            db,
+            item_name,
+            unit=unit,
+            plant=None,
+            last_complete_month=last_complete_month,
+            partial_trailing_month=partial_trailing_month,
+        )
 
         if result["status"] == "reliable":
             reliable_count += 1
@@ -880,21 +933,45 @@ def get_forecasting_dashboard_data(
     """
     run = get_or_create_latest_forecast_run(db)
 
-    items_query = db.query(ItemForecast).filter(ItemForecast.run_id == run.id)
-    if unit_filter and unit_filter != "All":
-        items_query = items_query.filter(ItemForecast.unit_of_measurement == unit_filter)
+    # Available plants from actual consumption transactions (all real company plants)
+    plants_available = sorted([
+        r[0] for r in db.query(ConsumptionTransaction.plant_name).distinct().all() if r[0]
+    ])
+
     if plant_filter and plant_filter != "All":
-        items_query = items_query.filter(ItemForecast.plant_name == plant_filter)
+        # Compute live plant-scoped forecasts for items consumed in the selected plant
+        plant_pairs_q = db.query(
+            ConsumptionTransaction.item_name,
+            ConsumptionTransaction.unit_of_measurement,
+        ).filter(ConsumptionTransaction.plant_name == plant_filter)
+        if unit_filter and unit_filter != "All":
+            plant_pairs_q = plant_pairs_q.filter(ConsumptionTransaction.unit_of_measurement == unit_filter)
+        plant_pairs = sorted(list({(r[0], r[1]) for r in plant_pairs_q.distinct().all() if r[0] and r[1]}))
+        last_complete_month, partial_trailing_month = _get_last_complete_month(db)
+        item_dicts = [
+            compute_item_forecast(
+                db,
+                iname,
+                unit=u,
+                plant=plant_filter,
+                last_complete_month=last_complete_month,
+                partial_trailing_month=partial_trailing_month,
+            )
+            for iname, u in plant_pairs
+        ]
+        units_available = sorted(list({i["unit_of_measurement"] for i in item_dicts if i.get("unit_of_measurement")}))
+    else:
+        items_query = db.query(ItemForecast).filter(ItemForecast.run_id == run.id)
+        if unit_filter and unit_filter != "All":
+            items_query = items_query.filter(ItemForecast.unit_of_measurement == unit_filter)
 
-    items = items_query.all()
-    item_dicts = [i.to_dict() for i in items]
+        items = items_query.all()
+        item_dicts = [i.to_dict() for i in items]
+        all_units_rows = db.query(ItemForecast.unit_of_measurement).filter(ItemForecast.run_id == run.id).distinct().all()
+        units_available = sorted([r[0] for r in all_units_rows if r[0]])
 
-    # Available units and plants for filter controls
-    units_available = sorted(list({i.unit_of_measurement for i in items if i.unit_of_measurement}))
     if not units_available:
-        units_available = ["MT", "KG", "PCS"]
-
-    plants_available = sorted([r[0] for r in db.query(ItemForecast.plant_name).filter(ItemForecast.run_id == run.id).distinct().all() if r[0]])
+        units_available = ["KGS", "PCS", "LTR", "MT"]
 
     # Select forecast field based on horizon
     forecast_field = f"forecast_m{horizon}" if horizon in [1, 3, 6] else "forecast_m3"

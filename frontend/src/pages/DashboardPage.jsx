@@ -41,24 +41,38 @@ function normalizeCategoryName(raw) {
 }
 
 export default function DashboardPage({ stats, inventory, onNavigateToInventory, onOpenAddModal }) {
-  const isStockNotAvailable = stats.stock_balance_status === 'Stock Balance Not Available';
-  const lowStockItemsList = isStockNotAvailable ? [] : inventory.filter((item) => item.is_low_stock && (item.minimum_stock_level || 0) > 0);
+  const isConsumptionDriven = stats.stock_balance_status === 'Consumption-Driven' || stats.stock_balance_status === 'Stock Balance Not Available';
+  const lowStockItemsList = React.useMemo(() => {
+    if (isConsumptionDriven) return [];
+    return inventory
+      .filter((item) => item.is_low_stock && (item.minimum_stock_level || 0) > 0)
+      .sort((a, b) => {
+        const ao = a.stock_status === 'out_of_stock' ? 0 : 1;
+        const bo = b.stock_status === 'out_of_stock' ? 0 : 1;
+        if (ao !== bo) return ao - bo;
+        return (b.avg_monthly_consumption || 0) - (a.avg_monthly_consumption || 0);
+      });
+  }, [inventory, isConsumptionDriven]);
 
-  // Dynamically compute category counts with strict normalization
+  // Top categories by closing stock value
   const dynamicCategories = React.useMemo(() => {
-    const counts = {};
+    const agg = {};
     (inventory || []).forEach((item) => {
       const cat = normalizeCategoryName(item.item_category);
-      counts[cat] = (counts[cat] || 0) + 1;
+      if (!agg[cat]) agg[cat] = { count: 0, value: 0 };
+      agg[cat].count += 1;
+      agg[cat].value += Number(item.closing_value || 0);
     });
 
-    return Object.entries(counts)
-      .map(([name, count]) => ({
+    return Object.entries(agg)
+      .map(([name, v]) => ({
         name,
-        count,
+        count: v.count,
+        value: v.value,
         desc: CATEGORY_DESCRIPTIONS[name] || 'Enterprise catalog material group',
       }))
-      .sort((a, b) => b.count - a.count);
+      .sort((a, b) => b.value - a.value || b.count - a.count)
+      .slice(0, 10);
   }, [inventory]);
 
   return (
@@ -95,14 +109,14 @@ export default function DashboardPage({ stats, inventory, onNavigateToInventory,
           <span className="demo-badge" style={{
             backgroundColor: stats.has_historical_data ? '#16a34a' : 'var(--amber-600)'
           }}>
-            {stats.has_historical_data ? 'Authentic Data Active' : 'Sample Demo Data'}
+            {stats.has_historical_data ? 'Live Production Data' : 'Awaiting Upload'}
           </span>
           <span>
-            {stats.demo_notice || 'All additions and edits persist in the local SQLite database.'}
+            {stats.demo_notice || 'All additions and edits persist in the database.'}
           </span>
         </div>
         <div style={{ fontSize: '0.75rem', fontWeight: 600, color: stats.has_historical_data ? '#15803d' : 'var(--grey-500)' }}>
-          {stats.has_historical_data ? 'Live Enterprise Ledger' : 'Phase 1 Foundation'}
+          {stats.has_historical_data ? 'Production Enterprise Ledger' : 'Ready for Import'}
         </div>
       </div>
 
@@ -121,27 +135,30 @@ export default function DashboardPage({ stats, inventory, onNavigateToInventory,
             <span style={{ fontWeight: 600, color: 'var(--navy-700)' }}>
               {stats.categories_count || 1} Categories
             </span>
-            <span>across 23 operational plants</span>
+            <span>across {stats.items_in_stock ? `${Number(stats.items_in_stock).toLocaleString()} items in stock` : 'store registry'}</span>
           </div>
         </div>
 
         {/* Metric 2: Total Stock */}
         <div className="metric-card">
           <div className="metric-card-top">
-            <span className="metric-label">Warehouse Stock Balance</span>
+            <span className="metric-label">Store Stock Value</span>
             <div className="metric-icon-box">
               <Scale size={18} />
             </div>
           </div>
-          <div className="metric-value" style={{ fontSize: stats.stock_balance_status === 'Stock Balance Not Available' || Number(stats.total_stock) === 0 ? '1.25rem' : '1.8rem', color: 'var(--navy-900)' }}>
-            {stats.stock_balance_status === 'Stock Balance Not Available' || Number(stats.total_stock) === 0 ? (
-              'Stock Balance Not Available'
+          <div className="metric-value" style={{ fontSize: isConsumptionDriven ? '1.15rem' : '1.45rem', color: 'var(--navy-900)' }}>
+            {isConsumptionDriven ? (
+              'Awaiting Stock Sheet'
             ) : (
-              Number(stats.total_stock).toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+              <>
+                <span style={{ fontSize: '0.9rem', fontWeight: 500, color: 'var(--grey-500)' }}>NPR </span>
+                {Number(stats.total_stock_value || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+              </>
             )}
           </div>
           <div className="metric-hint">
-            <span>{stats.stock_balance_status === 'Stock Balance Not Available' || Number(stats.total_stock) === 0 ? 'Historical consumption active; physical stock balance pending audit' : 'Aggregated physical stock on hand across yards'}</span>
+            <span>{isConsumptionDriven ? 'Upload the store stock sheet in Inventory for balances' : `Closing value per store stock sheet${stats.stock_as_of ? ` (${stats.stock_as_of})` : ''}`}</span>
           </div>
         </div>
 
@@ -166,22 +183,24 @@ export default function DashboardPage({ stats, inventory, onNavigateToInventory,
           </div>
         </div>
 
-        {/* Metric 4: Low Stock Items */}
-        <div className={`metric-card ${stats.stock_balance_status === 'Active' && stats.low_stock_items > 0 ? 'warning' : ''}`}>
+        {/* Metric 4: Low Stock / Procurement Alerts */}
+        <div className={`metric-card ${stats.low_stock_items > 0 ? 'warning' : ''}`}>
           <div className="metric-card-top">
-            <span className="metric-label">Low Stock Alerts</span>
+            <span className="metric-label">{isConsumptionDriven ? 'Demand Surge Alerts' : 'Low Stock Alerts'}</span>
             <div className="metric-icon-box">
               <AlertTriangle size={18} />
             </div>
           </div>
-          <div className="metric-value" style={{ fontSize: stats.stock_balance_status === 'Stock Balance Not Available' ? '1.25rem' : '1.8rem', color: stats.stock_balance_status === 'Active' && stats.low_stock_items > 0 ? 'var(--amber-800)' : 'var(--navy-900)' }}>
-            {stats.stock_balance_status === 'Stock Balance Not Available' ? 'Stock Balance Not Available' : stats.low_stock_items}
+          <div className="metric-value" style={{ fontSize: '1.8rem', color: stats.low_stock_items > 0 ? 'var(--amber-800)' : 'var(--navy-900)' }}>
+            {stats.low_stock_items}
           </div>
           <div className="metric-hint">
-            {stats.stock_balance_status === 'Stock Balance Not Available' ? (
-              <span style={{ color: 'var(--grey-600)' }}>Consumption file contains issue logs only; no stockouts inferred</span>
+            {isConsumptionDriven ? (
+              <span style={{ color: stats.low_stock_items > 0 ? 'var(--amber-800)' : 'var(--emerald-800)', fontWeight: 600 }}>
+                {stats.low_stock_items > 0 ? 'Items with increasing consumption trend' : 'No surging demand alerts'}
+              </span>
             ) : stats.low_stock_items > 0 ? (
-              <span style={{ color: 'var(--amber-800)', fontWeight: 600 }}>Requires replenishment reorder</span>
+              <span style={{ color: 'var(--amber-800)', fontWeight: 600 }}>{stats.out_of_stock_items || 0} out of stock · reorder required</span>
             ) : (
               <span style={{ color: 'var(--emerald-800)' }}>All items meet safety thresholds</span>
             )}
@@ -197,31 +216,35 @@ export default function DashboardPage({ stats, inventory, onNavigateToInventory,
             <div>
               <h3 className="content-card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <AlertTriangle size={18} color="var(--amber-600)" />
-                Low Stock Threshold Alerts
+                {isConsumptionDriven ? 'Procurement & Safety Stock Status' : 'Low Stock Threshold Alerts'}
               </h3>
-              <p className="content-card-desc">Material replenishment requirements based on safety threshold levels</p>
+              <p className="content-card-desc">
+                {isConsumptionDriven
+                  ? '15-day safety reorder thresholds calculated from real historical consumption'
+                  : 'Material replenishment requirements based on safety threshold levels'}
+              </p>
             </div>
             <span className="badge badge-category">
-              {isStockNotAvailable ? 'Pending Audit' : `${lowStockItemsList.length} Items`}
+              {isConsumptionDriven ? `${stats.low_stock_items} Surging` : `${lowStockItemsList.length} Items`}
             </span>
           </div>
 
-          {isStockNotAvailable ? (
+          {isConsumptionDriven ? (
             <div style={{
-              padding: '28px 20px',
+              padding: '24px 20px',
               textAlign: 'center',
-              backgroundColor: 'var(--grey-50)',
+              backgroundColor: '#fffbeb',
               borderRadius: '6px',
-              border: '1px dashed var(--grey-300)',
-              color: 'var(--grey-600)',
+              border: '1px solid #fde68a',
+              color: 'var(--amber-900)',
               fontSize: '0.85rem'
             }}>
-              <Info size={28} color="var(--navy-700)" style={{ margin: '0 auto 10px' }} />
+              <AlertTriangle size={26} color="var(--amber-600)" style={{ margin: '0 auto 10px' }} />
               <div style={{ fontWeight: 700, color: 'var(--navy-900)', marginBottom: '4px' }}>
-                Stock Balance Tracking Pending Audit
+                {stats.low_stock_items} Materials Showing Increasing Demand
               </div>
-              <div style={{ maxWidth: '460px', margin: '0 auto', fontSize: '0.8rem', lineHeight: '1.4' }}>
-                The authentic ERP workbook contains historical consumption logs (material issues), not physical stock balance snapshots or minimum reorder thresholds. Stock replenishment alerts require current warehouse inventory balances.
+              <div style={{ maxWidth: '460px', margin: '0 auto', fontSize: '0.8rem', lineHeight: '1.45', color: 'var(--grey-700)' }}>
+                Safety reorder thresholds are active across all {stats.total_items} materials based on real consumption rates. Open <strong>Stock Alerts</strong> to review surging items, demand spikes, and declining stock risks — or update on-hand stock quantities in Inventory for physical low-stock tracking.
               </div>
             </div>
           ) : lowStockItemsList.length === 0 ? (
@@ -242,27 +265,34 @@ export default function DashboardPage({ stats, inventory, onNavigateToInventory,
                 <tr>
                   <th>Code</th>
                   <th>Item Name</th>
-                  <th>Current</th>
-                  <th>Min Level</th>
-                  <th>Action</th>
+                  <th style={{ textAlign: 'right' }}>Closing Qty</th>
+                  <th style={{ textAlign: 'right' }}>Min Level</th>
+                  <th>Status</th>
                 </tr>
               </thead>
               <tbody>
-                {lowStockItemsList.map((item) => (
+                {lowStockItemsList.slice(0, 15).map((item) => (
                   <tr key={item.id}>
                     <td className="font-mono" style={{ fontWeight: 600 }}>{item.item_code}</td>
                     <td>{item.item_name}</td>
-                    <td style={{ fontWeight: 700, color: 'var(--amber-800)' }}>
-                      {item.available_quantity} {item.unit_of_measurement}
+                    <td style={{ fontWeight: 700, color: 'var(--amber-800)', textAlign: 'right' }}>
+                      {Number(item.available_quantity).toLocaleString()} {item.unit_of_measurement}
                     </td>
-                    <td style={{ color: 'var(--grey-500)' }}>
-                      {item.minimum_stock_level} {item.unit_of_measurement}
+                    <td style={{ color: 'var(--grey-500)', textAlign: 'right' }}>
+                      {Number(item.minimum_stock_level).toLocaleString()} {item.unit_of_measurement}
                     </td>
                     <td>
-                      <span className="badge badge-low">Reorder</span>
+                      <span className="badge badge-low">{item.stock_status === 'out_of_stock' ? 'Out of Stock' : 'Reorder'}</span>
                     </td>
                   </tr>
                 ))}
+                {lowStockItemsList.length > 15 && (
+                  <tr>
+                    <td colSpan="5" style={{ textAlign: 'center', fontSize: '0.78rem', color: 'var(--grey-500)' }}>
+                      Showing 15 most urgent of {lowStockItemsList.length}. Open Stock Alerts → Physical Stock for the full list.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           )}
@@ -272,9 +302,9 @@ export default function DashboardPage({ stats, inventory, onNavigateToInventory,
         <div className="content-card">
           <h3 className="content-card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Layers size={18} color="var(--navy-700)" />
-            Plant Inventory Categories
+            Top Store Categories by Value
           </h3>
-          <p className="content-card-desc">Overview of material types managed in SQLite warehouse registry</p>
+          <p className="content-card-desc">Item Sch-L2 groups from the store stock sheet (top 10 by closing value)</p>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             {dynamicCategories.map((cat) => (
@@ -292,7 +322,7 @@ export default function DashboardPage({ stats, inventory, onNavigateToInventory,
               >
                 <div>
                   <div style={{ fontWeight: 600, fontSize: '0.85rem', color: 'var(--navy-900)' }}>{cat.name}</div>
-                  <div style={{ fontSize: '0.75rem', color: 'var(--grey-500)' }}>{cat.desc}</div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--grey-500)' }}>NPR {Number(cat.value).toLocaleString(undefined, { maximumFractionDigits: 0 })} closing value</div>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <span className="badge badge-category">{cat.count} Items</span>

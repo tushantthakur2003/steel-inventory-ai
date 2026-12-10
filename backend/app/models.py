@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, Boolean
 from sqlalchemy.orm import relationship
@@ -15,13 +16,39 @@ class InventoryItem(Base):
     unit_of_measurement = Column(String(20), nullable=False)
     available_quantity = Column(Float, nullable=False, default=0.0)
     minimum_stock_level = Column(Float, nullable=False, default=0.0)
+    # Store stock sheet fields (exactly as provided in the ERP Store Stock Sheet)
+    opening_quantity = Column(Float, nullable=True)
+    closing_value = Column(Float, nullable=True)
+    godown_breakdown = Column(Text, nullable=True)  # JSON list: [{"godown", "opening_qty", "closing_qty", "closing_value"}]
+    stock_as_of = Column(String(30), nullable=True)
+    avg_monthly_consumption = Column(Float, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     def to_dict(self):
+        avail = float(self.available_quantity or 0.0)
+        min_lvl = float(self.minimum_stock_level or 0.0)
+        is_low = bool(min_lvl > 0 and avail <= min_lvl)
+        if is_low and avail <= 0:
+            status = "out_of_stock"
+        elif is_low:
+            status = "low"
+        elif avail > 0:
+            status = "adequate"
+        else:
+            status = "zero_no_demand"
+        try:
+            godowns = json.loads(self.godown_breakdown) if self.godown_breakdown else []
+        except (ValueError, TypeError):
+            godowns = []
         return {
             "id": self.id,
             "serial_number": f"STL-{self.id:04d}",
+            "opening_quantity": self.opening_quantity,
+            "closing_value": self.closing_value,
+            "godown_breakdown": godowns,
+            "stock_as_of": self.stock_as_of,
+            "avg_monthly_consumption": self.avg_monthly_consumption,
             "item_code": self.item_code,
             "official_item_code": self.official_item_code or "",
             "item_name": self.item_name,
@@ -29,8 +56,8 @@ class InventoryItem(Base):
             "unit_of_measurement": self.unit_of_measurement,
             "available_quantity": self.available_quantity,
             "minimum_stock_level": self.minimum_stock_level,
-            "is_low_stock": bool((self.minimum_stock_level or 0.0) > 0 and (self.available_quantity or 0.0) <= self.minimum_stock_level),
-            "stock_status": "unverified" if ((self.available_quantity or 0.0) == 0.0 and (self.minimum_stock_level or 0.0) == 0.0) else ("low" if ((self.minimum_stock_level or 0.0) > 0 and (self.available_quantity or 0.0) <= self.minimum_stock_level) else "adequate"),
+            "is_low_stock": is_low,
+            "stock_status": status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

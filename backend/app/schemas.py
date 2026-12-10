@@ -34,6 +34,11 @@ class InventoryItemResponse(InventoryItemBase):
     serial_number: str
     is_low_stock: bool
     stock_status: Optional[str] = None
+    opening_quantity: Optional[float] = None
+    closing_value: Optional[float] = None
+    godown_breakdown: Optional[list] = None
+    stock_as_of: Optional[str] = None
+    avg_monthly_consumption: Optional[float] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
 
@@ -52,6 +57,10 @@ class DashboardStatsResponse(BaseModel):
     has_historical_data: Optional[bool] = False
     consumption_unit: Optional[str] = "MT"
     stock_balance_status: Optional[str] = "Stock Balance Not Available"
+    total_stock_value: Optional[float] = 0.0
+    items_in_stock: Optional[int] = 0
+    out_of_stock_items: Optional[int] = 0
+    stock_as_of: Optional[str] = None
 
 
 # ==========================================

@@ -24,7 +24,7 @@ FIELD_SYNONYMS = {
         "code", "material number", "material no", "item number", "item_code", "material_code"
     ],
     "transaction_date": [
-        "issue voucher date", "issue date", "transaction date", "date", "posting date", "doc date",
+        "issue vr date", "issue voucher date", "issue date", "transaction date", "date", "posting date", "doc date",
         "document date", "consumption date", "trans date", "txn date", "issue_date",
         "trans_date", "entry date", "voucher date"
     ],
@@ -50,7 +50,7 @@ FIELD_SYNONYMS = {
         "cost_centre", "cost_center", "cc code", "cc", "section"
     ],
     "voucher_number": [
-        "issue voucher number", "voucher number", "voucher no", "issue voucher no",
+        "issue vr no", "issue voucher number", "voucher number", "voucher no", "issue voucher no",
         "voucher_number", "doc number", "voucher", "voucher num", "issue voucher", "doc no"
     ],
     "godown": [
@@ -73,16 +73,16 @@ FIELD_SYNONYMS = {
 
 SUBTOTAL_PATTERNS = [
     r"^\s*total\s*$", r"^\s*sub[\s\-_]*total\s*$", r"\bgrand[\s\-_]*total\b",
-    r"\bplant[\s\-_]*total\b", r"\bdept[\s\-_]*total\b", r"\bsummary\b",
-    r"\breport[\s\-_]*total\b", r"\bmonthly[\s\-_]*total\b", r"\byearly[\s\-_]*total\b",
-    r"^\s*sum\s*$"
+    r"\bplant[\s\-_]*total\b", r"\bdept[\s\-_]*total\b", r"-\s*total\s*$",
+    r"\bsummary\b", r"\breport[\s\-_]*total\b", r"\bmonthly[\s\-_]*total\b",
+    r"\byearly[\s\-_]*total\b", r"^\s*sum\s*$"
 ]
 
 
 def normalize_string(val: Any) -> str:
     if val is None or pd.isna(val):
         return ""
-    return str(val).strip()
+    return " ".join(str(val).split())
 
 
 def is_subtotal_row(row_dict: Dict[str, Any]) -> Tuple[bool, str]:
@@ -94,8 +94,8 @@ def is_subtotal_row(row_dict: Dict[str, Any]) -> Tuple[bool, str]:
     if not name and not date_val and qty_val is not None and not pd.isna(qty_val):
         return True, "Summary row with empty item name/date and aggregate totals"
 
-    # 2. Check metadata fields
-    for field in ["item_code", "plant_name", "cost_centre", "cost_centre_name"]:
+    # 2. Check metadata fields (including transaction_date for ERP 'Grand Total' labels)
+    for field in ["item_code", "plant_name", "cost_centre", "cost_centre_name", "transaction_date"]:
         val = normalize_string(row_dict.get(field, "")).lower()
         if not val:
             continue
@@ -150,7 +150,9 @@ def detect_columns(columns: List[str]) -> Dict[str, Optional[str]]:
 
     clean_cols = {}
     for col in columns:
-        clean = re.sub(r"[^a-zA-Z0-9\s]", "", str(col).lower()).strip()
+        normalized_col = " ".join(str(col).split()).lower()
+        clean = re.sub(r"[^a-zA-Z0-9\s]", "", normalized_col).strip()
+        clean = re.sub(r"\s+", " ", clean)
         clean_cols[col] = clean
 
     # First pass: Exact matches
@@ -181,32 +183,63 @@ def detect_columns(columns: List[str]) -> Dict[str, Optional[str]]:
     return mapping
 
 
+def _detect_header_row_index(raw_df: pd.DataFrame) -> int:
+    """Scan the first 10 rows to find the actual table header row (skips ERP title banners)."""
+    best_idx = 0
+    best_score = -1
+    max_scan = min(10, len(raw_df))
+    for i in range(max_scan):
+        row_vals = [" ".join(str(v).split()) for v in raw_df.iloc[i].tolist() if v is not None and not pd.isna(v)]
+        if len(row_vals) < 3:
+            continue
+        mapping = detect_columns(row_vals)
+        score = sum(1 for v in mapping.values() if v is not None)
+        if score > best_score:
+            best_score = score
+            best_idx = i
+    return best_idx if best_score >= 3 else 0
+
+
 def read_file_to_dataframe(file_path: str) -> pd.DataFrame:
-    """Safely load Excel (.xlsx, .xls) or CSV into a Pandas DataFrame."""
+    """Safely load Excel (.xlsx, .xls — including OOXML files with .xls extension) or CSV into a Pandas DataFrame."""
     ext = os.path.splitext(file_path)[1].lower()
-    if ext in [".xlsx", ".xlsm", ".xltx"]:
-        df = pd.read_excel(file_path, engine="openpyxl")
+
+    # Check magic bytes to detect OOXML (.xlsx) archives saved with a .xls extension
+    with open(file_path, "rb") as f:
+        magic = f.read(4)
+    is_ooxml_zip = (magic == b"PK\x03\x04")
+
+    if ext in [".xlsx", ".xlsm", ".xltx"] or (ext == ".xls" and is_ooxml_zip):
+        with open(file_path, "rb") as f:
+            raw_df = pd.read_excel(f, engine="openpyxl", header=None)
     elif ext == ".xls":
         try:
-            df = pd.read_excel(file_path, engine="xlrd")
+            raw_df = pd.read_excel(file_path, engine="xlrd", header=None)
         except Exception:
-            # Some older xls files are tab-delimited or openpyxl
-            df = pd.read_excel(file_path)
+            with open(file_path, "rb") as f:
+                raw_df = pd.read_excel(f, engine="openpyxl", header=None)
     elif ext == ".csv":
-        # Try multiple encodings
         for encoding in ["utf-8", "latin1", "cp1252", "utf-16"]:
             try:
-                df = pd.read_csv(file_path, encoding=encoding)
+                raw_df = pd.read_csv(file_path, encoding=encoding, header=None)
                 break
             except (UnicodeDecodeError, Exception):
                 continue
         else:
-            df = pd.read_csv(file_path, errors="replace")
+            raw_df = pd.read_csv(file_path, errors="replace", header=None)
     else:
         raise ValueError(f"Unsupported file format: {ext}. Please upload .xlsx, .xls, or .csv")
 
-    # Clean column names (strip whitespace)
-    df.columns = [str(c).strip() for c in df.columns]
+    if raw_df.empty:
+        return raw_df
+
+    header_idx = _detect_header_row_index(raw_df)
+    headers = [
+        " ".join(str(c).split()) if (c is not None and not pd.isna(c) and str(c).strip()) else f"Unnamed_{i}"
+        for i, c in enumerate(raw_df.iloc[header_idx].tolist())
+    ]
+    df = raw_df.iloc[header_idx + 1 :].copy().reset_index(drop=True)
+    df.columns = headers
     return df
 
 

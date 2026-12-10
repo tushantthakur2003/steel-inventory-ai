@@ -281,6 +281,7 @@ export default function App() {
             categories={categories}
             onOpenAddModal={canWrite ? () => setIsAddModalOpen(true) : undefined}
             onDeleteItem={canWrite ? handleDeleteItem : undefined}
+            onStockSheetImported={canWrite ? loadData : undefined}
             searchTerm={searchTerm}
             setSearchTerm={setSearchTerm}
             selectedCategory={selectedCategory}

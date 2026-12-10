@@ -63,14 +63,12 @@ _raw_cors = os.getenv(
 ).strip()
 CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip()]
 
-# Demo data guardrails: disabled automatically in production unless explicitly enabled
+# Demo data guardrails: disabled by default so production/real company data is never overwritten
 _allow_demo_env = os.getenv("ALLOW_DEMO_RESET", "").strip().lower()
 if _allow_demo_env in ("true", "1", "yes"):
     ALLOW_DEMO_RESET = True
-elif _allow_demo_env in ("false", "0", "no"):
-    ALLOW_DEMO_RESET = False
 else:
-    ALLOW_DEMO_RESET = not IS_PRODUCTION
+    ALLOW_DEMO_RESET = False
 
 # Optional bootstrap admin credentials for automated cloud deployments
 DEFAULT_ADMIN_EMAIL = os.getenv("DEFAULT_ADMIN_EMAIL", "").strip().lower()

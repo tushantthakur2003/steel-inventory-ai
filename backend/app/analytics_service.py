@@ -120,11 +120,11 @@ def compute_consumption_analytics(
     min_date = min(all_dates) if all_dates else None
     max_date = max(all_dates) if all_dates else None
 
-    # Calculate month count for monthly average
+    # Calculate exact calendar month span (365 days = 12.0 months)
     if min_date and max_date:
-        months_span = max(1, (max_date.year - min_date.year) * 12 + max_date.month - min_date.month + 1)
+        months_span = max(1.0, ((max_date - min_date).days + 1) / 30.4375)
     else:
-        months_span = 1
+        months_span = 1.0
 
     # Group by item for Top 20 items & trend calculation
     item_groups: Dict[str, Dict[str, Any]] = {}

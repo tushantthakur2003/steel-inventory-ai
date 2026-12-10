@@ -50,22 +50,37 @@ from app.auth import (
 )
 from app import crud
 from app.seed_data import seed_database_if_empty, SEED_ITEMS
-from app import excel_service, analytics_service, forecasting_service
+from app import excel_service, analytics_service, forecasting_service, stock_service
 
 UPLOAD_DIR = excel_service.UPLOAD_DIR
+
+
+def _ensure_inventory_stock_columns():
+    """Lightweight migration: add store stock sheet columns to existing inventory_items tables."""
+    from sqlalchemy import inspect, text
+    new_cols = {
+        "opening_quantity": "FLOAT",
+        "closing_value": "FLOAT",
+        "godown_breakdown": "TEXT",
+        "stock_as_of": "VARCHAR(30)",
+        "avg_monthly_consumption": "FLOAT",
+    }
+    existing = {c["name"] for c in inspect(engine).get_columns("inventory_items")}
+    with engine.begin() as conn:
+        for col, ddl in new_cols.items():
+            if col not in existing:
+                conn.execute(text(f"ALTER TABLE inventory_items ADD COLUMN {col} {ddl}"))
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Create DB tables (including users)
     Base.metadata.create_all(bind=engine)
+    _ensure_inventory_stock_columns()
     db = SessionLocal()
     try:
         # Bootstrap initial admin if DEFAULT_ADMIN_* env vars are configured
         bootstrap_admin_if_configured(db)
-        # Seed sample steel inventory data ONLY in non-production / demo-enabled mode
-        if ALLOW_DEMO_RESET:
-            seed_database_if_empty(db)
     finally:
         db.close()
     yield
@@ -320,7 +335,7 @@ def get_dashboard(
 @app.get("/api/inventory", response_model=list[InventoryItemResponse])
 def list_inventory(
     skip: int = Query(0, ge=0),
-    limit: int = Query(2000, ge=1, le=5000),
+    limit: int = Query(20000, ge=1, le=50000),
     search: str = Query(None, description="Search term for name, code or category"),
     category: str = Query(None, description="Filter by category"),
     _user: User = Depends(get_current_user),
@@ -344,6 +359,35 @@ def add_inventory_item(
             detail=f"An item with code '{item.item_code.strip().upper()}' already exists."
         )
     return crud.create_item(db, item)
+
+
+@app.post("/api/inventory/import-stock-sheet")
+def import_store_stock_sheet(
+    file: UploadFile = File(...),
+    _user: User = Depends(require_roles("admin", "manager")),
+    db: Session = Depends(get_db),
+):
+    """Upload the ERP Store Stock Sheet to rebuild the Inventory Master with real closing balances."""
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in (".xlsx", ".xlsm", ".xls"):
+        raise HTTPException(status_code=400, detail="Please upload the stock sheet as an Excel file (.xlsx).")
+    stamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    safe_name = f"stock_sheet_{stamp}{ext}"
+    dest = os.path.join(UPLOAD_DIR, safe_name)
+    with open(dest, "wb") as out:
+        shutil.copyfileobj(file.file, out)
+    try:
+        result = stock_service.import_stock_sheet(db, dest)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    # Refresh AI forecasts so alerts reflect the new stock registry
+    try:
+        forecasting_service.generate_and_store_all_forecasts(db, trigger_source="stock_sheet_import")
+    except Exception:
+        db.rollback()
+    result["original_filename"] = file.filename
+    return result
 
 
 @app.get("/api/inventory/{item_id}", response_model=InventoryItemResponse)

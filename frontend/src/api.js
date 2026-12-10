@@ -179,7 +179,7 @@ export async function fetchDashboard() {
   }
 }
 
-export async function fetchInventory(search = '', category = '', skip = 0, limit = 2000) {
+export async function fetchInventory(search = '', category = '', skip = 0, limit = 20000) {
   try {
     const params = new URLSearchParams();
     if (search) params.append('search', search);
@@ -247,6 +247,20 @@ export async function resetDemoData() {
 // ==========================================
 // Phase 2: Historical Excel Upload & Analytics
 // ==========================================
+
+export async function uploadStockSheet(file) {
+  const formData = new FormData();
+  formData.append('file', file);
+  const res = await apiFetch(`${BASE_URL}/inventory/import-stock-sheet`, {
+    method: 'POST',
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to import stock sheet (${res.status})`);
+  }
+  return await res.json();
+}
 
 export async function uploadHistoricalFile(file) {
   const formData = new FormData();
